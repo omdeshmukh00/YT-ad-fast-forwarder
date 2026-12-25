@@ -1,27 +1,50 @@
 "use strict";
 
-const toggleSwitch = document.getElementById("toggleSwitch");
-const statusDot = document.getElementById("statusDot");
-const statusText = document.getElementById("statusText");
+const adToggleSwitch = document.getElementById("adToggleSwitch");
+const adStatusDot = document.getElementById("adStatusDot");
+const adStatusText = document.getElementById("adStatusText");
 
-function renderState(enabled) {
-  toggleSwitch.checked = enabled;
-  statusDot.classList.toggle("active", enabled);
-  statusText.textContent = enabled ? "Enabled on YouTube" : "Disabled";
+const speedToggleSwitch = document.getElementById("speedToggleSwitch");
+const speedStatusDot = document.getElementById("speedStatusDot");
+const speedStatusText = document.getElementById("speedStatusText");
+
+function renderAdState(enabled) {
+  adToggleSwitch.checked = enabled;
+  adStatusDot.classList.toggle("active", enabled);
+  adStatusText.textContent = enabled ? "Enabled on YouTube" : "Disabled";
 }
 
-chrome.storage.local.get({ enabled: true }, (items) => {
-  if (chrome.runtime.lastError) {
-    renderState(true);
-    return;
+function renderSpeedState(enabled) {
+  speedToggleSwitch.checked = enabled;
+  speedStatusDot.classList.toggle("active", enabled);
+  speedStatusText.textContent = enabled ? "Active on all video sites" : "Disabled";
+}
+
+chrome.storage.local.get(
+  { enabled: true, speedControllerEnabled: true },
+  (items) => {
+    if (chrome.runtime.lastError) {
+      renderAdState(true);
+      renderSpeedState(true);
+      return;
+    }
+    renderAdState(Boolean(items.enabled));
+    renderSpeedState(Boolean(items.speedControllerEnabled));
   }
-  renderState(Boolean(items.enabled));
+);
+
+adToggleSwitch.addEventListener("change", () => {
+  const enabled = adToggleSwitch.checked;
+  renderAdState(enabled);
+  chrome.storage.local.set({ enabled }, () => {
+    void chrome.runtime.lastError;
+  });
 });
 
-toggleSwitch.addEventListener("change", () => {
-  const enabled = toggleSwitch.checked;
-  renderState(enabled);
-  chrome.storage.local.set({ enabled }, () => {
+speedToggleSwitch.addEventListener("change", () => {
+  const speedControllerEnabled = speedToggleSwitch.checked;
+  renderSpeedState(speedControllerEnabled);
+  chrome.storage.local.set({ speedControllerEnabled }, () => {
     void chrome.runtime.lastError;
   });
 });

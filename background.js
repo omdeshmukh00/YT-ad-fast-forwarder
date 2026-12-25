@@ -207,32 +207,55 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 });
 
 chrome.runtime.onInstalled.addListener(() => {
-  chrome.storage.local.get({ enabled: true }, (items) => {
+  chrome.storage.local.get({ enabled: true, speedControllerEnabled: true }, (items) => {
     if (chrome.runtime.lastError) {
       return;
     }
+    const updates = {};
     if (typeof items.enabled !== "boolean") {
-      chrome.storage.local.set({ enabled: true });
+      updates.enabled = true;
+    }
+    if (typeof items.speedControllerEnabled !== "boolean") {
+      updates.speedControllerEnabled = true;
+    }
+    if (Object.keys(updates).length > 0) {
+      chrome.storage.local.set(updates);
     }
   });
 
-  chrome.tabs.query({ url: "*://*.youtube.com/*" }, (tabs) => {
+  chrome.tabs.query({}, (tabs) => {
     if (chrome.runtime.lastError || !Array.isArray(tabs)) {
       return;
     }
     for (const tab of tabs) {
-      if (typeof tab.id !== "number") {
+      if (typeof tab.id !== "number" || typeof tab.url !== "string") {
         continue;
       }
+      if (!tab.url.startsWith("http://") && !tab.url.startsWith("https://")) {
+        continue;
+      }
+
       chrome.scripting.executeScript(
         {
-          target: { tabId: tab.id },
-          files: ["content.js"]
+          target: { tabId: tab.id, allFrames: true },
+          files: ["speed-controller.js"]
         },
         () => {
           void chrome.runtime.lastError;
         }
       );
+
+      if (/^https?:\/\/([^/]+\.)?youtube\.com(\/|$)/i.test(tab.url)) {
+        chrome.scripting.executeScript(
+          {
+            target: { tabId: tab.id },
+            files: ["content.js"]
+          },
+          () => {
+            void chrome.runtime.lastError;
+          }
+        );
+      }
     }
   });
 });
