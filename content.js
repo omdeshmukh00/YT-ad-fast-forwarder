@@ -27,6 +27,8 @@
   let isHandlingAd = false;
   let originalMuted = false;
   let originalPlaybackRate = 1.0;
+  let lastNonAdMuted = false;
+  let hasObservedNonAdVideo = false;
   let activeVideo = null;
   let lastClickTime = 0;
 
@@ -263,7 +265,7 @@
   function handleActiveAd(player, video) {
     if (video) {
       if (!isHandlingAd) {
-        originalMuted = Boolean(video.muted);
+        originalMuted = hasObservedNonAdVideo ? lastNonAdMuted : false;
         const currentRate = video.playbackRate;
         originalPlaybackRate =
           Number.isFinite(currentRate) &&
@@ -358,8 +360,14 @@
 
     if (isAdPlaying(player)) {
       handleActiveAd(player, video);
-    } else if (isHandlingAd) {
-      restoreVideoState(video);
+    } else {
+      if (isHandlingAd) {
+        restoreVideoState(video);
+      }
+      if (video && video.isConnected) {
+        lastNonAdMuted = Boolean(video.muted);
+        hasObservedNonAdVideo = true;
+      }
     }
   }
 

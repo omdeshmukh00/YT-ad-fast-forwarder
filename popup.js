@@ -11,7 +11,9 @@ const speedStatusText = document.getElementById("speedStatusText");
 function renderAdState(enabled) {
   adToggleSwitch.checked = enabled;
   adStatusDot.classList.toggle("active", enabled);
-  adStatusText.textContent = enabled ? "Enabled on YouTube" : "Disabled";
+  adStatusText.textContent = enabled
+    ? "Active on YouTube & OTT sites"
+    : "Disabled";
 }
 
 function renderSpeedState(enabled) {

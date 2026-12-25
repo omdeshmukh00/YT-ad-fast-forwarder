@@ -9,6 +9,7 @@
   const MIN_SPEED = 0.25;
   const MAX_SPEED = 4.0;
   const STEP_SPEED = 0.05;
+  const AD_SPEED_CANDIDATES = [16.0, 8.0, 4.0];
   const PRESETS = [
     { value: 1.0, label: "1.0", subLabel: "Normal" },
     { value: 1.25, label: "1.25" },
@@ -20,8 +21,46 @@
   const MIN_VIDEO_WIDTH = 160;
   const MIN_VIDEO_HEIGHT = 90;
   const IDLE_HIDE_DELAY_MS = 2800;
+  const SYNC_INTERVAL_MS = 250;
+  const SKIP_CLICK_THROTTLE_MS = 850;
 
-  let isFeatureEnabled = true;
+  const IS_YOUTUBE = /(^|\.)youtube\.com$/i.test(window.location.hostname);
+
+  const AD_CLASS_OR_ID_PATTERN =
+    /(^|[^a-z])(ad-showing|ad-playing|ad-interrupting|vjs-ad-playing|jw-flag-ads|ima-ad-playing|ima-ad-container|videoAdUi|ad-overlay|ad-container|ad-badge|ad-timer|ad-countdown|ad-info|skip-ad|adOverlay|adContainer|adBadge|adTimer|adCountdown|adInfo|skipAd|AdOverlay|AdContainer|AdBadge|AdTimer|AdCountdown)/;
+
+  const OTT_SKIP_SELECTORS = [
+    ".videoAdUiSkipButton",
+    ".videoAdUiSkipButtonExperimentalText",
+    'button[aria-label*="Skip Ad" i]',
+    'button[aria-label*="Skip Ads" i]'
+  ];
+
+  const AD_TEXT_PATTERNS = [
+    /^Ad$/i,
+    /^Ad\s*[•·:\-|]\s*\d+/i,
+    /^Ad\s+\d+\s*(?:of|\/)\s*\d+/i,
+    /^Ads?\s*(?:will\s+)?(?:end|ends|remaining|left)\s*(?:in)?\s*\d*/i,
+    /^(?:Your\s+)?video\s+will\s+(?:resume|play|start)\s+after\s+(?:the\s+)?ad/i,
+    /^Skip\s+Ads?$/i,
+    /^Sponsored\s*[•·:\-|]?\s*Ad$/i,
+    /^Advertisement$/i
+  ];
+
+  const AD_URL_PATTERN =
+    /(doubleclick\.net|googlesyndication\.com|imasdk\.googleapis\.com|\/gampad\/ads|adsystem\.com|serving-sys\.com|\/vast\/|\/vmap\/)/i;
+  const AD_TOKEN_PATTERN =
+    /(^|[-_.\s])(ad|ads|ad-video|preroll|midroll)([-_.\s]|$)/i;
+
+  let isAdAutoSkipEnabled = true;
+  let isSpeedUIEnabled = true;
+
+  // Per-tab cached state: speed & non-ad mute state reset to defaults (1.0 / unmuted) in new tabs.
+  let tabDesiredRate = 1.0;
+  let tabDesiredMuted = false;
+  let hasObservedNonAdMute = false;
+  let postAdRestoreUntil = 0;
+
   let hostEl = null;
   let shadow = null;
   let fabBtn = null;
@@ -42,11 +81,19 @@
   let lastPointerX = -1;
   let lastPointerY = -1;
 
+  // OTT ad tracking state
+  let isHandlingOttAd = false;
+  let preAdMuted = false;
+  let adVideoRef = null;
+  let lastOttSkipClickTime = 0;
+
+  // Track last media load timestamp on YouTube to distinguish player resets from native speed picks
+  let lastMediaLoadTime = 0;
+
   // Custom dragged position relative to the active video rect (null = default corner)
   let customOffset = null;
   let dragState = null;
 
-  const desiredRates = new WeakMap();
   const boundVideos = new WeakSet();
 
   function clampSpeed(value) {
@@ -70,7 +117,7 @@
   }
 
   function isYouTubeAdActive(video) {
-    if (!video || !video.closest) {
+    if (!IS_YOUTUBE || !video || !video.closest) {
       return false;
     }
     const player = video.closest(".html5-video-player");
@@ -83,7 +130,7 @@
     );
   }
 
-  function isElementVisible(el) {
+  function isElementVisible(el, minWidth = 1, minHeight = 1) {
     if (!el || !el.isConnected) {
       return false;
     }
@@ -96,7 +143,31 @@
       return false;
     }
     const rect = el.getBoundingClientRect();
-    return rect.width >= MIN_VIDEO_WIDTH && rect.height >= MIN_VIDEO_HEIGHT;
+    return rect.width >= minWidth && rect.height >= minHeight;
+  }
+
+  function rectsIntersect(a, b) {
+    return (
+      a.left < b.right &&
+      a.right > b.left &&
+      a.top < b.bottom &&
+      a.bottom > b.top
+    );
+  }
+
+  function getIntersectionArea(rect) {
+    const left = Math.max(0, rect.left);
+    const top = Math.max(0, rect.top);
+    const right = Math.min(window.innerWidth, rect.right);
+    const bottom = Math.min(window.innerHeight, rect.bottom);
+    if (right <= left || bottom <= top) {
+      return 0;
+    }
+    return (right - left) * (bottom - top);
+  }
+
+  function isPointInRect(x, y, rect) {
+    return x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
   }
 
   function collectAllVideos(root, results = []) {
@@ -119,27 +190,12 @@
     return results;
   }
 
-  function isPointInRect(x, y, rect) {
-    return x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
-  }
-
-  function getIntersectionArea(rect) {
-    const left = Math.max(0, rect.left);
-    const top = Math.max(0, rect.top);
-    const right = Math.min(window.innerWidth, rect.right);
-    const bottom = Math.min(window.innerHeight, rect.bottom);
-    if (right <= left || bottom <= top) {
-      return 0;
-    }
-    return (right - left) * (bottom - top);
-  }
-
   function findPrimaryVideo() {
     const allVideos = collectAllVideos(document);
     const candidates = [];
 
     for (const video of allVideos) {
-      if (!isElementVisible(video)) {
+      if (!isElementVisible(video, MIN_VIDEO_WIDTH, MIN_VIDEO_HEIGHT)) {
         continue;
       }
       const rect = video.getBoundingClientRect();
@@ -180,6 +236,309 @@
     });
 
     return candidates[0].video;
+  }
+
+  function getPlayerRoot(video) {
+    if (!video || !video.isConnected) {
+      return null;
+    }
+    const videoRect = video.getBoundingClientRect();
+    let current = video.parentElement;
+    let best = video.parentElement || document.body;
+
+    for (let depth = 0; depth < 8 && current; depth++) {
+      if (current === document.body || current === document.documentElement) {
+        break;
+      }
+      const rect = current.getBoundingClientRect();
+      // Stop expanding if the ancestor grows much larger than the video player area
+      if (
+        rect.width <= Math.max(videoRect.width * 1.35, videoRect.width + 120) &&
+        rect.height <= Math.max(videoRect.height * 1.35, videoRect.height + 160)
+      ) {
+        best = current;
+      }
+      current = current.parentElement;
+    }
+
+    return best;
+  }
+
+  function isSubtitleOrExcludedElement(el) {
+    if (!el || (hostEl && hostEl.contains(el))) {
+      return true;
+    }
+    if (
+      el.closest &&
+      el.closest(
+        '[class*="caption" i], [class*="subtitle" i], [data-testid*="subtitle" i], [data-testid*="caption" i]'
+      )
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  function isExplicitAdPlayingClass(el) {
+    const classStr = typeof el.className === "string" ? el.className : "";
+    return /(^|[-_\s])(ad-showing|ad-playing|ad-interrupting|vjs-ad-playing|jw-flag-ads|ima-ad-playing)([-_\s]|$)/i.test(
+      classStr
+    );
+  }
+
+  function detectOttAd(video) {
+    if (IS_YOUTUBE || !video || !video.isConnected) {
+      return false;
+    }
+
+    const videoSrc = video.currentSrc || video.src || "";
+    if (videoSrc && AD_URL_PATTERN.test(videoSrc)) {
+      return true;
+    }
+
+    const videoIdent = `${video.id || ""} ${typeof video.className === "string" ? video.className : ""}`;
+    if (AD_TOKEN_PATTERN.test(videoIdent)) {
+      return true;
+    }
+
+    const videoRect = video.getBoundingClientRect();
+    if (videoRect.width < MIN_VIDEO_WIDTH || videoRect.height < MIN_VIDEO_HEIGHT) {
+      return false;
+    }
+
+    // Check ancestor classes directly up to body
+    let ancestor = video.parentElement;
+    for (let i = 0; i < 8 && ancestor && ancestor !== document.documentElement; i++) {
+      if (isExplicitAdPlayingClass(ancestor)) {
+        return true;
+      }
+      ancestor = ancestor.parentElement;
+    }
+
+    const playerRoot = getPlayerRoot(video);
+    if (!playerRoot) {
+      return false;
+    }
+
+    // Check known visible ad overlay containers & ad badges inside the player
+    const overlayCandidates = playerRoot.querySelectorAll(
+      "div, span, p, button, a, label, strong, iframe, section, aside"
+    );
+    for (const node of overlayCandidates) {
+      if (isSubtitleOrExcludedElement(node)) {
+        continue;
+      }
+      if (!isElementVisible(node, 14, 12)) {
+        continue;
+      }
+      const nodeRect = node.getBoundingClientRect();
+      if (!rectsIntersect(nodeRect, videoRect)) {
+        continue;
+      }
+
+      const classStr = typeof node.className === "string" ? node.className : "";
+      const testId = node.getAttribute("data-testid") || "";
+      const ariaLabel = node.getAttribute("aria-label") || "";
+      const ident = `${classStr} ${testId} ${node.id || ""}`;
+
+      if (AD_CLASS_OR_ID_PATTERN.test(ident)) {
+        if (isExplicitAdPlayingClass(node)) {
+          return true;
+        }
+        const hasContent =
+          node.textContent.trim().length > 0 ||
+          Boolean(node.querySelector("video, iframe, button, img"));
+        if (hasContent) {
+          return true;
+        }
+      }
+
+      if (/^Skip\s+Ads?$/i.test(ariaLabel.trim())) {
+        return true;
+      }
+
+      if (
+        node.children.length <= 2 &&
+        nodeRect.width <= videoRect.width * 0.65 &&
+        nodeRect.height <= 120
+      ) {
+        const text = (node.textContent || "").replace(/\s+/g, " ").trim();
+        if (!text || text.length > 60) {
+          continue;
+        }
+        if (/\bad[-\s]?free\b/i.test(text) || /^Ad\s+in\b/i.test(text)) {
+          continue;
+        }
+        for (const pattern of AD_TEXT_PATTERNS) {
+          if (pattern.test(text)) {
+            return true;
+          }
+        }
+      }
+    }
+
+    return false;
+  }
+
+  function findOttSkipButton(video) {
+    if (!video || !video.isConnected) {
+      return null;
+    }
+    const videoRect = video.getBoundingClientRect();
+    const playerRoot = getPlayerRoot(video);
+    if (!playerRoot) {
+      return null;
+    }
+
+    const isClickable = (el) => {
+      if (!el || isSubtitleOrExcludedElement(el)) {
+        return false;
+      }
+      if (!isElementVisible(el, 24, 16)) {
+        return false;
+      }
+      if (el.disabled || el.getAttribute("aria-disabled") === "true") {
+        return false;
+      }
+      const style = window.getComputedStyle(el);
+      if (style.pointerEvents === "none") {
+        return false;
+      }
+      const rect = el.getBoundingClientRect();
+      return rectsIntersect(rect, videoRect);
+    };
+
+    for (const selector of OTT_SKIP_SELECTORS) {
+      const matches = playerRoot.querySelectorAll(selector);
+      for (const el of matches) {
+        if (isClickable(el)) {
+          return el;
+        }
+      }
+    }
+
+    const buttons = playerRoot.querySelectorAll('button, [role="button"], a');
+    for (const btn of buttons) {
+      if (!isClickable(btn)) {
+        continue;
+      }
+      const classStr = typeof btn.className === "string" ? btn.className : "";
+      const testId = btn.getAttribute("data-testid") || "";
+      if (/(^|[^a-z])(skip-ad|skipAd|SkipAd)/i.test(`${classStr} ${testId}`)) {
+        return btn;
+      }
+      const text = (btn.textContent || "").replace(/\s+/g, " ").trim();
+      if (/^Skip(\s+Ads?)?(\s*[›»\u203a>])?$/i.test(text) && !/intro|recap/i.test(text)) {
+        return btn;
+      }
+    }
+
+    return null;
+  }
+
+  function triggerOttSkipClick(button) {
+    const now = Date.now();
+    if (now - lastOttSkipClickTime < SKIP_CLICK_THROTTLE_MS) {
+      return;
+    }
+    lastOttSkipClickTime = now;
+
+    const rect = button.getBoundingClientRect();
+    const x = rect.left + rect.width / 2;
+    const y = rect.top + rect.height / 2;
+
+    if (chrome.runtime?.id) {
+      try {
+        chrome.runtime.sendMessage({ action: "TRUSTED_CLICK", x, y }, (response) => {
+          const err = chrome.runtime.lastError;
+          if (err || (response && response.ok === false)) {
+            try {
+              button.click();
+            } catch (_) {
+              // Ignore fallback click errors
+            }
+          }
+        });
+        return;
+      } catch (_) {
+        // Fallback below
+      }
+    }
+
+    try {
+      button.click();
+    } catch (_) {
+      // Ignore fallback click errors
+    }
+  }
+
+  function applyMaxAdPlaybackRate(video) {
+    if (!video || !video.isConnected) {
+      return;
+    }
+    for (const rate of AD_SPEED_CANDIDATES) {
+      if (Math.abs(video.playbackRate - rate) < 0.01) {
+        return;
+      }
+      try {
+        video.playbackRate = rate;
+        if (video.playbackRate > 1.0) {
+          return;
+        }
+      } catch (_) {
+        // Try next lower supported rate
+      }
+    }
+  }
+
+  function restoreOttVideoAfterAd(video, nextVideo) {
+    if (!isHandlingOttAd) {
+      return;
+    }
+    const targetMute = hasObservedNonAdMute ? Boolean(tabDesiredMuted) : false;
+    const targets = new Set();
+    if (adVideoRef && adVideoRef.isConnected) {
+      targets.add(adVideoRef);
+    }
+    if (video && video.isConnected) {
+      targets.add(video);
+    }
+    if (nextVideo && nextVideo.isConnected) {
+      targets.add(nextVideo);
+    }
+
+    for (const target of targets) {
+      try {
+        target.muted = targetMute;
+      } catch (_) {
+        // Ignore media property errors
+      }
+      applyPlaybackRateSafely(target, tabDesiredRate);
+    }
+
+    postAdRestoreUntil = Date.now() + 1500;
+    isHandlingOttAd = false;
+    preAdMuted = false;
+    adVideoRef = null;
+  }
+
+  function applyPlaybackRateSafely(video, rate) {
+    if (!video || !video.isConnected) {
+      return;
+    }
+    isApplyingRate = true;
+    try {
+      if ("preservesPitch" in video) {
+        video.preservesPitch = true;
+      }
+      if (Math.abs(video.playbackRate - rate) > 0.01) {
+        video.playbackRate = rate;
+      }
+    } catch (_) {
+      // Ignore playbackRate errors on unready media
+    } finally {
+      isApplyingRate = false;
+    }
   }
 
   function getMountTarget() {
@@ -263,6 +622,12 @@
         .aff-fab.custom-speed {
           border-color: rgba(255, 59, 92, 0.9);
           box-shadow: 0 0 0 2px rgba(255, 59, 92, 0.22), 0 4px 16px rgba(0, 0, 0, 0.45);
+        }
+
+        .aff-fab.ad-active {
+          border-color: #f59e0b;
+          background: rgba(245, 158, 11, 0.22);
+          box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.35), 0 4px 16px rgba(0, 0, 0, 0.45);
         }
 
         .aff-fab-label {
@@ -537,7 +902,6 @@
       scheduleIdleFade();
     });
 
-    // Drag & click handling on floating circular button
     fabBtn.addEventListener("pointerdown", (e) => {
       if (e.button !== 0) {
         return;
@@ -607,14 +971,12 @@
 
     minusBtn.addEventListener("click", (e) => {
       e.stopPropagation();
-      const current = getCurrentDisplaySpeed();
-      applySpeedToActiveVideo(clampSpeed(current - STEP_SPEED));
+      applySpeedToActiveVideo(clampSpeed(tabDesiredRate - STEP_SPEED));
     });
 
     plusBtn.addEventListener("click", (e) => {
       e.stopPropagation();
-      const current = getCurrentDisplaySpeed();
-      applySpeedToActiveVideo(clampSpeed(current + STEP_SPEED));
+      applySpeedToActiveVideo(clampSpeed(tabDesiredRate + STEP_SPEED));
     });
 
     sliderEl.addEventListener("input", (e) => {
@@ -651,19 +1013,6 @@
     );
   }
 
-  function getCurrentDisplaySpeed() {
-    if (!activeVideo) {
-      return 1.0;
-    }
-    const stored = desiredRates.get(activeVideo);
-    if (typeof stored === "number" && Number.isFinite(stored)) {
-      return stored;
-    }
-    return Number.isFinite(activeVideo.playbackRate) && activeVideo.playbackRate > 0
-      ? activeVideo.playbackRate
-      : 1.0;
-  }
-
   function updateUIReadout(rate) {
     if (!fabBtn || !popupEl) {
       return;
@@ -671,6 +1020,7 @@
 
     const clamped = Math.min(MAX_SPEED, Math.max(MIN_SPEED, rate));
     fabLabel.textContent = formatBadgeSpeed(rate);
+    fabBtn.classList.remove("ad-active");
     fabBtn.classList.toggle("custom-speed", Math.abs(rate - 1.0) > 0.01);
 
     readoutEl.textContent = formatReadoutSpeed(rate);
@@ -688,23 +1038,11 @@
 
   function applySpeedToActiveVideo(newRate) {
     const clamped = clampSpeed(newRate);
-    if (!activeVideo || !activeVideo.isConnected) {
-      return;
-    }
+    tabDesiredRate = clamped;
 
-    desiredRates.set(activeVideo, clamped);
-
-    if (!isYouTubeAdActive(activeVideo)) {
-      isApplyingRate = true;
-      try {
-        if ("preservesPitch" in activeVideo) {
-          activeVideo.preservesPitch = true;
-        }
-        activeVideo.playbackRate = clamped;
-      } catch (_) {
-        // Ignore playbackRate errors on unready media
-      } finally {
-        isApplyingRate = false;
+    if (activeVideo && activeVideo.isConnected) {
+      if (!isYouTubeAdActive(activeVideo) && !isHandlingOttAd) {
+        applyPlaybackRateSafely(activeVideo, clamped);
       }
     }
 
@@ -724,7 +1062,7 @@
     isPopupOpen = true;
     fabBtn.classList.add("open");
     popupEl.classList.add("open");
-    updateUIReadout(getCurrentDisplaySpeed());
+    updateUIReadout(tabDesiredRate);
     positionElements();
     wakeUI();
   }
@@ -755,7 +1093,7 @@
       hostEl.style.display = "none";
       return;
     }
-    hostEl.style.display = "block";
+    hostEl.style.display = isSpeedUIEnabled ? "block" : "none";
 
     const fabSize = 44;
     let fabLeft;
@@ -765,7 +1103,6 @@
       fabLeft = rect.left + customOffset.x;
       fabTop = rect.top + customOffset.y;
     } else {
-      // Position below typical top-right OTT headers (e.g. Hotstar Quality/Subtitles)
       fabLeft = visibleRight - fabSize - 18;
       fabTop = visibleTop + 72;
       if (fabTop + fabSize > visibleBottom - 56) {
@@ -784,7 +1121,6 @@
       const popupHeight = popupEl.offsetHeight || 168;
       const gap = 10;
 
-      // Prefer opening below and aligned to the right edge of the circular button
       let popupLeft = fabLeft + fabSize - popupWidth;
       if (popupLeft < 10) {
         popupLeft = fabLeft;
@@ -835,40 +1171,75 @@
     }
     boundVideos.add(video);
 
-    const reapplyIfNeeded = () => {
-      if (!isFeatureEnabled || isYouTubeAdActive(video)) {
+    const markLoad = () => {
+      lastMediaLoadTime = Date.now();
+    };
+
+    const reapplyDesiredState = () => {
+      if (isYouTubeAdActive(video) || isHandlingOttAd) {
         return;
       }
-      const desired = desiredRates.get(video);
-      if (typeof desired === "number" && Math.abs(video.playbackRate - desired) > 0.01) {
-        isApplyingRate = true;
+      if (Math.abs(video.playbackRate - tabDesiredRate) > 0.01) {
+        applyPlaybackRateSafely(video, tabDesiredRate);
+      }
+      if (Date.now() < postAdRestoreUntil && hasObservedNonAdMute) {
         try {
-          video.playbackRate = desired;
+          if (video.muted !== tabDesiredMuted) {
+            video.muted = tabDesiredMuted;
+          }
         } catch (_) {
-          // Ignore unready state
-        } finally {
-          isApplyingRate = false;
+          // Ignore mute restore errors
         }
       }
     };
 
-    video.addEventListener("loadedmetadata", reapplyIfNeeded);
-    video.addEventListener("playing", reapplyIfNeeded);
+    video.addEventListener("loadstart", markLoad);
+    video.addEventListener("loadedmetadata", () => {
+      markLoad();
+      reapplyDesiredState();
+    });
+    video.addEventListener("playing", reapplyDesiredState);
+
+    video.addEventListener("volumechange", () => {
+      if (isYouTubeAdActive(video) || isHandlingOttAd) {
+        return;
+      }
+      // During the brief post-ad transition, don't let a stale player mute state overwrite user's pre-ad mute preference
+      if (Date.now() < postAdRestoreUntil && video.muted && !tabDesiredMuted) {
+        try {
+          video.muted = false;
+        } catch (_) {
+          // Ignore mute restore errors
+        }
+        return;
+      }
+      tabDesiredMuted = Boolean(video.muted);
+      hasObservedNonAdMute = true;
+    });
 
     video.addEventListener("ratechange", () => {
-      if (isApplyingRate || isYouTubeAdActive(video)) {
+      if (isApplyingRate || isYouTubeAdActive(video) || isHandlingOttAd) {
         return;
       }
       const current = video.playbackRate;
-      if (Number.isFinite(current) && current > 0) {
-        // If an external site control changed playbackRate to a non-default speed, sync it;
-        // if it reset to 1.0 when user didn't pick 1.0, keep readout synced if user changed via native UI.
-        if (Math.abs(current - 1.0) > 0.01) {
-          desiredRates.set(video, current);
+      if (!Number.isFinite(current) || current <= 0) {
+        return;
+      }
+
+      // On YouTube, sync external speed changes (e.g. native gear menu) when not right after load/ad
+      if (IS_YOUTUBE) {
+        const justLoaded = Date.now() - lastMediaLoadTime < 1200;
+        if (Math.abs(current - 1.0) > 0.01 || (!justLoaded && Math.abs(tabDesiredRate - 1.0) > 0.01)) {
+          if (current <= MAX_SPEED) {
+            tabDesiredRate = clampSpeed(current);
+          }
         }
-        if (video === activeVideo) {
-          updateUIReadout(getCurrentDisplaySpeed());
-        }
+      } else if (Math.abs(current - 1.0) > 0.01 && current <= MAX_SPEED) {
+        tabDesiredRate = clampSpeed(current);
+      }
+
+      if (video === activeVideo && fabBtn) {
+        updateUIReadout(tabDesiredRate);
       }
     });
   }
@@ -880,16 +1251,11 @@
       return;
     }
 
-    if (!isFeatureEnabled) {
-      if (hostEl) {
-        hostEl.style.display = "none";
-      }
-      closePopup();
-      return;
-    }
-
     const nextVideo = findPrimaryVideo();
     if (!nextVideo) {
+      if (isHandlingOttAd) {
+        restoreOttVideoAfterAd(null);
+      }
       activeVideo = null;
       if (hostEl) {
         hostEl.style.display = "none";
@@ -899,18 +1265,84 @@
     }
 
     if (nextVideo !== activeVideo) {
+      if (isHandlingOttAd && adVideoRef && adVideoRef !== nextVideo) {
+        restoreOttVideoAfterAd(adVideoRef, nextVideo);
+      }
       activeVideo = nextVideo;
       customOffset = null;
       bindVideoListeners(activeVideo);
     }
 
+    // Handle ad detection & fast-forwarding on JioHotstar / other OTT platforms
+    let adRunning = false;
+    if (IS_YOUTUBE) {
+      adRunning = isYouTubeAdActive(activeVideo);
+      if (!adRunning) {
+        tabDesiredMuted = Boolean(activeVideo.muted);
+        hasObservedNonAdMute = true;
+      }
+    } else if (isAdAutoSkipEnabled && detectOttAd(activeVideo)) {
+      adRunning = true;
+      if (!isHandlingOttAd) {
+        preAdMuted = hasObservedNonAdMute ? tabDesiredMuted : false;
+        isHandlingOttAd = true;
+        adVideoRef = activeVideo;
+      }
+      try {
+        if (!activeVideo.muted) {
+          activeVideo.muted = true;
+        }
+      } catch (_) {
+        // Ignore mute errors
+      }
+      applyMaxAdPlaybackRate(activeVideo);
+
+      const skipBtn = findOttSkipButton(activeVideo);
+      if (skipBtn) {
+        triggerOttSkipClick(skipBtn);
+      }
+    } else {
+      if (isHandlingOttAd) {
+        restoreOttVideoAfterAd(activeVideo, nextVideo);
+      } else {
+        if (Date.now() < postAdRestoreUntil && hasObservedNonAdMute) {
+          try {
+            if (activeVideo.muted !== tabDesiredMuted) {
+              activeVideo.muted = tabDesiredMuted;
+            }
+          } catch (_) {
+            // Ignore mute restore errors
+          }
+        } else {
+          tabDesiredMuted = Boolean(activeVideo.muted);
+          hasObservedNonAdMute = true;
+        }
+      }
+      if (Math.abs(activeVideo.playbackRate - tabDesiredRate) > 0.01) {
+        applyPlaybackRateSafely(activeVideo, tabDesiredRate);
+      }
+    }
+
+    if (!isSpeedUIEnabled) {
+      if (hostEl) {
+        hostEl.style.display = "none";
+      }
+      closePopup();
+      return;
+    }
+
     ensureUI();
 
-    if (isYouTubeAdActive(activeVideo)) {
-      fabLabel.textContent = "AD";
+    if (adRunning) {
+      const adRate =
+        Number.isFinite(activeVideo.playbackRate) && activeVideo.playbackRate > 1.0
+          ? formatBadgeSpeed(activeVideo.playbackRate)
+          : "AD";
+      fabLabel.textContent = adRate === "16x" ? "16x" : "AD";
       fabBtn.classList.remove("custom-speed");
+      fabBtn.classList.add("ad-active");
     } else {
-      updateUIReadout(getCurrentDisplaySpeed());
+      updateUIReadout(tabDesiredRate);
     }
 
     positionElements();
@@ -926,18 +1358,31 @@
 
   function init() {
     if (chrome.storage?.local) {
-      chrome.storage.local.get({ speedControllerEnabled: true }, (items) => {
-        if (!chrome.runtime.lastError && typeof items.speedControllerEnabled === "boolean") {
-          isFeatureEnabled = items.speedControllerEnabled;
+      chrome.storage.local.get(
+        { enabled: true, speedControllerEnabled: true },
+        (items) => {
+          if (!chrome.runtime.lastError) {
+            if (typeof items.enabled === "boolean") {
+              isAdAutoSkipEnabled = items.enabled;
+            }
+            if (typeof items.speedControllerEnabled === "boolean") {
+              isSpeedUIEnabled = items.speedControllerEnabled;
+            }
+          }
+          scheduleSync();
         }
-        scheduleSync();
-      });
+      );
 
       chrome.storage.onChanged.addListener((changes, areaName) => {
-        if (areaName !== "local" || !changes.speedControllerEnabled) {
+        if (areaName !== "local") {
           return;
         }
-        isFeatureEnabled = Boolean(changes.speedControllerEnabled.newValue);
+        if (changes.enabled) {
+          isAdAutoSkipEnabled = Boolean(changes.enabled.newValue);
+        }
+        if (changes.speedControllerEnabled) {
+          isSpeedUIEnabled = Boolean(changes.speedControllerEnabled.newValue);
+        }
         scheduleSync();
       });
     }
@@ -970,7 +1415,7 @@
       { passive: true }
     );
 
-    setInterval(syncState, 750);
+    setInterval(syncState, SYNC_INTERVAL_MS);
     scheduleSync();
   }
 
