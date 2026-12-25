@@ -45,6 +45,11 @@ function attachDebugger(tabId) {
       const err = chrome.runtime.lastError;
       if (err) {
         const message = err.message || "Failed to attach debugger";
+        if (message.includes("Another debugger is already attached")) {
+          // Could be left attached from before an MV3 service worker restart, or DevTools is open.
+          resolve({ ok: false, error: message, maybeOwnDebugger: true });
+          return;
+        }
         resolve({ ok: false, error: message });
         return;
       }
@@ -116,7 +121,7 @@ async function performTrustedClick(tabId, frameId, initialX, initialY) {
   clearDetachTimer(tabId);
 
   const attachResult = await attachDebugger(tabId);
-  if (!attachResult.ok) {
+  if (!attachResult.ok && !attachResult.maybeOwnDebugger) {
     return attachResult;
   }
 
@@ -125,7 +130,7 @@ async function performTrustedClick(tabId, frameId, initialX, initialY) {
 
   // Attaching chrome.debugger opens the "debugging this browser" infobar,
   // which shifts the viewport vertically. Re-measure coordinates after layout settles.
-  if (!attachResult.alreadyAttached) {
+  if (attachResult.ok && !attachResult.alreadyAttached) {
     await sleep(BANNER_SETTLE_DELAY_MS);
     const fresh = await getFreshSkipCoordinates(tabId, frameId);
     if (fresh) {
@@ -147,6 +152,10 @@ async function performTrustedClick(tabId, frameId, initialX, initialY) {
   });
 
   if (!moveResult.ok) {
+    if (attachResult.maybeOwnDebugger) {
+      // Another external debugger (e.g. Chrome DevTools) is attached to this tab.
+      return { ok: false, error: attachResult.error };
+    }
     if (moveResult.error && moveResult.error.includes("not attached")) {
       attachedTabs.delete(tabId);
       clearDetachTimer(tabId);
@@ -154,6 +163,10 @@ async function performTrustedClick(tabId, frameId, initialX, initialY) {
       scheduleDetach(tabId);
     }
     return moveResult;
+  }
+
+  if (attachResult.maybeOwnDebugger) {
+    attachedTabs.add(tabId);
   }
 
   const pressResult = await sendDebuggerCommand(tabId, "Input.dispatchMouseEvent", {

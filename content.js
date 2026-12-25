@@ -248,11 +248,11 @@
       chrome.runtime.sendMessage({ action: "TRUSTED_CLICK", x, y }, (response) => {
         const err = chrome.runtime.lastError;
         if (err) {
-          console.warn("[Ad Fast-Forwarder] Message error:", err.message);
+          console.debug("[Ad Fast-Forwarder] Message notice:", err.message);
           return;
         }
         if (response && response.ok === false && response.error) {
-          console.warn("[Ad Fast-Forwarder] Trusted click failed:", response.error);
+          console.debug("[Ad Fast-Forwarder] Trusted click skipped:", response.error);
         }
       });
     } catch (_) {
